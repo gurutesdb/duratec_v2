@@ -1,0 +1,123 @@
+"""Build assets/js/insert3d-data.js: the hero's real insert photos (as data URIs) plus each photo's
+traced outline, so the homepage can extrude the real product photo into a solid 3D object.
+
+Data URIs are used because Chrome refuses to upload file:// images into WebGL; this way the 3D hero
+also works when the site is opened straight from disk.
+
+Run:  python tools/build-insert3d-data.py      (needs Pillow only)
+"""
+import base64, io, json, os, re
+from collections import deque
+from PIL import Image
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, 'assets', 'images', 'products', 'turning-grades')
+OUT = os.path.join(ROOT, 'assets', 'js', 'insert3d-data.js')
+TEX_MAX = 768      # texture size (longest side)
+GRID = 260         # outline tracing grid (longest side)
+
+
+def hero_picks():
+    src = open(os.path.join(ROOT, 'tools', 'build-pages.js'), encoding='utf8').read()
+    m = re.search(r"const HERO_PICKS = (\{.*?\});", src)
+    picks = re.findall(r"'([a-z0-9-]+)'", m.group(1).split('{', 1)[1])
+    return [p for p in picks if p not in ('ss', 'steel')]
+
+
+def components(mask, w, h):
+    seen = bytearray(w * h)
+    comps = []
+    for i in range(w * h):
+        if mask[i] and not seen[i]:
+            q = deque([i]); seen[i] = 1; pix = []
+            while q:
+                j = q.popleft(); pix.append(j); x, y = j % w, j // w
+                for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < w and 0 <= ny < h:
+                        k = ny * w + nx
+                        if mask[k] and not seen[k]:
+                            seen[k] = 1; q.append(k)
+            comps.append(pix)
+    return comps
+
+
+def trace(pixset, w, h):
+    """Moore-neighbour boundary trace of one component; returns the outer boundary (clockwise in image space)."""
+    start = min(pixset, key=lambda j: (j // w, j % w))
+    inside = lambda x, y: 0 <= x < w and 0 <= y < h and (y * w + x) in pixset
+    nb = [(-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1)]
+    sx, sy = start % w, start // w
+    pts = [(sx, sy)]; cx, cy = sx, sy; back = 0  # we entered start from the west
+    for _ in range(len(pixset) * 4 + 16):
+        found = False
+        for k in range(8):
+            d = (back + 1 + k) % 8
+            nx, ny = cx + nb[d][0], cy + nb[d][1]
+            if inside(nx, ny):
+                back = (d + 4) % 8; cx, cy = nx, ny; found = True
+                break
+        if not found or (cx, cy) == (sx, sy):
+            break
+        pts.append((cx, cy))
+    return pts
+
+
+def rdp(pts, eps):
+    if len(pts) < 3:
+        return pts
+    (x1, y1), (x2, y2) = pts[0], pts[-1]
+    dx, dy = x2 - x1, y2 - y1; L = (dx * dx + dy * dy) ** .5 or 1e-9
+    dmax, idx = 0, 0
+    for i in range(1, len(pts) - 1):
+        d = abs(dy * pts[i][0] - dx * pts[i][1] + x2 * y1 - y2 * x1) / L
+        if d > dmax:
+            dmax, idx = d, i
+    if dmax > eps:
+        return rdp(pts[:idx + 1], eps)[:-1] + rdp(pts[idx:], eps)
+    return [pts[0], pts[-1]]
+
+
+def build(name):
+    im = Image.open(os.path.join(SRC, name + '.webp')).convert('RGBA')
+    bbox = im.getchannel('A').point(lambda a: 255 if a > 24 else 0).getbbox()
+    im = im.crop(bbox)
+    W, H = im.size
+    # texture
+    s = min(1, TEX_MAX / max(W, H)); tex = im.resize((max(1, round(W * s)), max(1, round(H * s))), Image.LANCZOS)
+    buf = io.BytesIO(); tex.save(buf, 'WEBP', quality=88, method=6)
+    uri = 'data:image/webp;base64,' + base64.b64encode(buf.getvalue()).decode()
+    # outline(s)
+    g = GRID / max(W, H); gw, gh = max(2, round(W * g)), max(2, round(H * g))
+    a = im.getchannel('A').resize((gw, gh), Image.BILINEAR)
+    mask = bytes(1 if v > 110 else 0 for v in list(a.getdata()))
+    comps = sorted(components(mask, gw, gh), key=len, reverse=True)
+    shapes = []
+    for c in comps:
+        if len(c) < max(40, len(comps[0]) * 0.03):
+            continue
+        ring = trace(set(c), gw, gh)
+        m = len(ring) // 2  # a closed ring is simplified as two open halves
+        ring = rdp(ring[:m + 1], 0.9)[:-1] + rdp(ring[m:] + [ring[0]], 0.9)[:-1]
+        if len(ring) >= 3:
+            shapes.append([[round(x / (gw - 1), 4), round(y / (gh - 1), 4)] for x, y in ring])
+    # edge colour for the flanks: average of opaque pixels near the outline, darkened a little
+    small = im.resize((64, max(1, round(64 * H / W)))); px = [p for p in list(small.getdata()) if p[3] > 200]
+    r = sum(p[0] for p in px) / len(px); gc = sum(p[1] for p in px) / len(px); b = sum(p[2] for p in px) / len(px)
+    side = '#%02x%02x%02x' % (int(r * .7), int(gc * .7), int(b * .7))
+    return {'img': uri, 'aspect': round(W / H, 4), 'shapes': shapes, 'side': side}
+
+
+def main():
+    data = {}
+    for n in hero_picks():
+        data[n] = build(n)
+        print(n, 'shapes', len(data[n]['shapes']), 'points', sum(len(s) for s in data[n]['shapes']), 'tex KB', len(data[n]['img']) // 1365)
+    js = ('/* generated by tools/build-insert3d-data.py: real Duratec insert photos + traced outlines for the 3D hero. Do not edit. */\n'
+          'window.DURATEC_INSERTS = ' + json.dumps(data, separators=(',', ':')) + ';\n')
+    open(OUT, 'w', encoding='utf8').write(js)
+    print('wrote', OUT, len(js) // 1024, 'KB')
+
+
+if __name__ == '__main__':
+    main()
